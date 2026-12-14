@@ -27,6 +27,365 @@ function appendRenderedContent(container, content) {
   container.insertAdjacentHTML("beforeend", String(content));
 }
 
+const GEOSERVICE_CAPABILITIES_DEFAULT_RETRIES = 1;
+const GEOSERVICE_CAPABILITIES_RETRY_DELAY_MS = 600;
+const GEOSERVICE_CAPABILITIES_TIMEOUT_MS = 15000;
+const _capabilitiesRequestCache = new Map();
+
+function clearCapabilitiesCache() {
+  _capabilitiesRequestCache.clear();
+}
+
+function stripLayerPrefix(layerName) {
+  if (typeof layerName !== "string") return "";
+  const idx = layerName.indexOf(":");
+  return idx >= 0 ? layerName.slice(idx + 1) : layerName;
+}
+
+function normalizeGeoserviceBaseUrl(rawHost, service = "wms") {
+  const trimmed = String(rawHost || "").trim();
+  if (!trimmed) return "";
+  const svc = String(service || "wms").trim().toLowerCase();
+
+  const applyServicePath = (pathValue) => {
+    const cleanPath =
+      pathValue && pathValue !== "/" ? pathValue.replace(/\/+$/, "") : pathValue || "";
+    const lowerPath = cleanPath.toLowerCase();
+
+    if (
+      svc === "wms" &&
+      lowerPath.includes("/geoserver") &&
+      !lowerPath.endsWith("/wms") &&
+      !lowerPath.endsWith("/ows")
+    ) {
+      return `${cleanPath}/wms`;
+    }
+    if (
+      svc === "wmts" &&
+      lowerPath.includes("/geoserver") &&
+      !lowerPath.endsWith("/wmts") &&
+      !lowerPath.endsWith("/ows")
+    ) {
+      return `${cleanPath}/gwc/service/wmts`;
+    }
+    return cleanPath || "/";
+  };
+
+  if (typeof URL === "function") {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.hash = "";
+      parsed.pathname = applyServicePath(parsed.pathname);
+
+      const keysToDelete = [];
+      for (const key of parsed.searchParams.keys()) {
+        const lowerKey = key.toLowerCase();
+        if (
+          lowerKey === "service" ||
+          lowerKey === "request" ||
+          lowerKey === "version"
+        ) {
+          keysToDelete.push(key);
+        }
+      }
+      if (keysToDelete.length > 0) {
+        keysToDelete.forEach((key) => parsed.searchParams.delete(key));
+      } else if (parsed.search === "?") {
+        parsed.search = "";
+      }
+
+      return parsed.toString().replace(/\?$/, "");
+    } catch (_err) {
+      // Fallback for relative URLs or restricted environments
+    }
+  }
+
+  const withoutHash = trimmed.split("#")[0];
+  const qIdx = withoutHash.indexOf("?");
+  const rawPath = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const rawQuery = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : "";
+  const normalizedPath = applyServicePath(rawPath).replace(/\/$/, "") || rawPath;
+
+  const keptParams = rawQuery
+    .split("&")
+    .filter((part) => {
+      if (!part) return false;
+      const eqIdx = part.indexOf("=");
+      const key = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).toLowerCase();
+      return key !== "service" && key !== "request" && key !== "version";
+    });
+
+  return keptParams.length > 0
+    ? `${normalizedPath}?${keptParams.join("&")}`
+    : normalizedPath;
+}
+
+function buildCapabilitiesUrl(rawHost, service = "wms", version = "1.3.0") {
+  const baseUrl = normalizeGeoserviceBaseUrl(rawHost, service);
+  if (!baseUrl) return "";
+  const serviceUpper = String(service || "wms").trim().toUpperCase();
+  const separator = baseUrl.includes("?") ? "&" : "?";
+  const params = [`service=${encodeURIComponent(serviceUpper)}`];
+  if (version !== undefined && version !== null && String(version).trim() !== "") {
+    params.push(`version=${encodeURIComponent(String(version).trim())}`);
+  }
+  params.push("request=GetCapabilities");
+  return `${baseUrl}${separator}${params.join("&")}`;
+}
+
+function buildLegendGraphicUrl(
+  rawHost,
+  service = "wms",
+  version = "1.1.1",
+  layerName = "",
+) {
+  const baseUrl = normalizeGeoserviceBaseUrl(rawHost, service);
+  if (!baseUrl) return "";
+  const serviceUpper = String(service || "wms").trim().toUpperCase();
+  const ver =
+    version !== undefined && version !== null && String(version).trim() !== ""
+      ? String(version).trim()
+      : "1.1.1";
+  const separator = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${separator}service=${encodeURIComponent(serviceUpper)}&version=${encodeURIComponent(ver)}&request=GetLegendGraphic&format=image%2Fpng&layer=${encodeURIComponent(layerName || "")}`;
+}
+
+function extractOgcExceptionMessage(xmlDoc) {
+  if (!xmlDoc || typeof xmlDoc.getElementsByTagName !== "function") {
+    return null;
+  }
+  const allElements = Array.from(xmlDoc.getElementsByTagName("*") || []);
+  const exceptionNodes = allElements.filter((el) => {
+    const local = (el.localName || el.nodeName || "").toLowerCase();
+    return local === "serviceexception" || local === "exceptiontext";
+  });
+  if (exceptionNodes.length === 0) {
+    const rootName = (
+      xmlDoc.documentElement?.localName ||
+      xmlDoc.documentElement?.nodeName ||
+      ""
+    ).toLowerCase();
+    if (
+      rootName === "serviceexceptionreport" ||
+      rootName === "exceptionreport"
+    ) {
+      return (
+        xmlDoc.documentElement?.textContent?.trim() ||
+        "Excepción OGC sin detalle"
+      );
+    }
+    return null;
+  }
+  const messages = exceptionNodes
+    .map((node) => node?.textContent?.trim())
+    .filter(Boolean);
+  return messages.length > 0 ? messages.join(" | ") : "Excepción OGC sin detalle";
+}
+
+function classifyGeoserviceError(
+  error,
+  timeoutMs = GEOSERVICE_CAPABILITIES_TIMEOUT_MS,
+) {
+  if (!error) {
+    return { code: "UNKNOWN", reason: "Error desconocido", retryable: false };
+  }
+  if (error.name === "AbortError" || error.code === "TIMEOUT") {
+    return {
+      code: "TIMEOUT",
+      reason: `Tiempo de espera agotado (${timeoutMs} ms)`,
+      retryable: true,
+    };
+  }
+  if (typeof error.status === "number") {
+    const statusText = error.statusText ? ` ${error.statusText}` : "";
+    const retryable =
+      error.status === 408 ||
+      error.status === 429 ||
+      (error.status >= 500 && error.status <= 599);
+    return {
+      code: `HTTP_${error.status}`,
+      reason: `Respuesta HTTP ${error.status}${statusText}`,
+      retryable,
+    };
+  }
+  if (error.code === "INVALID_XML") {
+    return {
+      code: "INVALID_XML",
+      reason: "La respuesta del servidor no es un XML GetCapabilities válido",
+      retryable: false,
+    };
+  }
+  if (error.code === "OGC_EXCEPTION") {
+    return {
+      code: "OGC_EXCEPTION",
+      reason: `Excepción OGC del servidor: ${error.ogcMessage || error.message}`,
+      retryable: false,
+    };
+  }
+  const message = error.message || String(error);
+  const isNetworkLike =
+    error.name === "TypeError" ||
+    error instanceof TypeError ||
+    /failed to fetch|networkerror|network request failed|load failed|cors|ssl|tls|cert/i.test(
+      message,
+    );
+  if (isNetworkLike) {
+    return {
+      code: "NETWORK_CORS_TLS",
+      reason: `Error de red, CORS o certificado SSL/TLS (${message}). Verificar en DevTools > Red si el servidor bloquea CORS o presenta error de certificado/conexión.`,
+      retryable: true,
+    };
+  }
+  return {
+    code: error.code || "UNKNOWN",
+    reason: message,
+    retryable: false,
+  };
+}
+
+function formatGeoserviceErrorLog(context = {}, error = null) {
+  const serviceLabel = String(context.service || "OWS").toUpperCase();
+  const serviceName = context.name || context.section || "Servicio sin nombre";
+  const section = context.section || "sin-sección";
+  const host = context.host || "sin-host";
+  const url = error?.url || context.url || host;
+  const attempts = error?.attempts || 1;
+  const layers =
+    Array.isArray(context.allowedLayers) && context.allowedLayers.length > 0
+      ? context.allowedLayers.join(", ")
+      : "todas las capas del servicio";
+  const classified = error?.classified || classifyGeoserviceError(error);
+
+  return (
+    `[Geoservicio ${serviceLabel}] Error al cargar "${serviceName}" (sección: "${section}") tras ${attempts} intento(s).\n` +
+    `  Host configurado: ${host}\n` +
+    `  URL solicitada: ${url}\n` +
+    `  Capas esperadas: ${layers}\n` +
+    `  Motivo: ${classified.reason}`
+  );
+}
+
+function logGeoserviceFailure(context = {}, error = null) {
+  console.error(formatGeoserviceErrorLog(context, error), error);
+}
+
+function fetchCapabilitiesWithRetry(url, options = {}) {
+  if (!url) {
+    return Promise.reject(
+      new Error("No se especificó una URL válida para GetCapabilities"),
+    );
+  }
+  const maxRetries = Number.isFinite(options.maxRetries)
+    ? options.maxRetries
+    : GEOSERVICE_CAPABILITIES_DEFAULT_RETRIES;
+  const retryDelayMs = Number.isFinite(options.retryDelayMs)
+    ? options.retryDelayMs
+    : GEOSERVICE_CAPABILITIES_RETRY_DELAY_MS;
+  const timeoutMs = Number.isFinite(options.timeoutMs)
+    ? options.timeoutMs
+    : GEOSERVICE_CAPABILITIES_TIMEOUT_MS;
+  const fetchFn =
+    options.fetchFn || (typeof fetch === "function" ? fetch : null);
+  const useCache = options.useCache !== false;
+  const context = options.context || {};
+
+  if (!fetchFn) {
+    return Promise.reject(new Error("fetch API no disponible"));
+  }
+
+  if (useCache && _capabilitiesRequestCache.has(url)) {
+    return _capabilitiesRequestCache.get(url);
+  }
+
+  const sleep = (ms) =>
+    ms > 0 && typeof setTimeout === "function"
+      ? new Promise((resolve) => setTimeout(resolve, ms))
+      : Promise.resolve();
+
+  const runAttempts = async () => {
+    const totalAttempts = maxRetries + 1;
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+      let controller = null;
+      let timerId = null;
+
+      try {
+        if (
+          typeof AbortController === "function" &&
+          typeof setTimeout === "function" &&
+          timeoutMs > 0
+        ) {
+          controller = new AbortController();
+          timerId = setTimeout(() => controller.abort(), timeoutMs);
+        }
+
+        const response = await fetchFn(
+          url,
+          controller ? { signal: controller.signal } : undefined,
+        );
+
+        if (!response || !response.ok) {
+          const status = response ? response.status : undefined;
+          const statusText = response ? response.statusText || "" : "";
+          const httpError = new Error(
+            status != null
+              ? `GetCapabilities request failed: ${status} ${statusText}`.trim()
+              : "GetCapabilities request failed: empty response",
+          );
+          if (status != null) {
+            httpError.status = status;
+            httpError.statusText = statusText;
+          }
+          throw httpError;
+        }
+
+        const text = await response.text();
+        return { text, url, attempts: attempt };
+      } catch (err) {
+        lastError =
+          err && typeof err === "object" && "message" in err
+            ? err
+            : new Error(String(err));
+        const classified = classifyGeoserviceError(lastError, timeoutMs);
+        lastError.attempts = attempt;
+        lastError.url = url;
+        lastError.classified = classified;
+
+        if (attempt < totalAttempts && classified.retryable) {
+          const serviceLabel = String(context.service || "OWS").toUpperCase();
+          const targetLabel = context.name || context.section || url;
+          console.warn(
+            `[Geoservicio ${serviceLabel}] Falló el intento ${attempt}/${totalAttempts} para "${targetLabel}" (${url}). Motivo: ${classified.reason}. Reintentando...`,
+          );
+          await sleep(retryDelayMs * attempt);
+          continue;
+        }
+        throw lastError;
+      } finally {
+        if (timerId !== null && typeof clearTimeout === "function") {
+          clearTimeout(timerId);
+        }
+      }
+    }
+
+    throw lastError;
+  };
+
+  const promise = runAttempts().catch((err) => {
+    if (useCache) {
+      _capabilitiesRequestCache.delete(url);
+    }
+    throw err;
+  });
+
+  if (useCache) {
+    _capabilitiesRequestCache.set(url, promise);
+  }
+
+  return promise;
+}
+
 /******************************************
 Class Capa
 ******************************************/
@@ -85,15 +444,11 @@ class Capa {
     if (this.host == null) {
       return "";
     }
-    return (
-      this.host +
-      "/ows?service=" +
-      this.servicio +
-      "&version=" +
-      this.version +
-      "&request=GetLegendGraphic&" +
-      "format=image/png&layer=" +
-      this.nombre
+    return buildLegendGraphicUrl(
+      this.host,
+      this.servicio,
+      this.version,
+      this.nombre,
     );
   }
 
@@ -138,25 +493,7 @@ class Capa {
     if (this.host == null) {
       return "";
     }
-    let owsHost = this.host;
-    /* isMapserver = this.host.includes('cgi-bin');
-        
-        if (!isMapserver) {   
-            if (this.servicio === "wms") { owsHost += "/wms?"};
-            //if (this.servicio === "mapserver") { owsHost };
-        } */
-    if (
-      this.servicio === "wms" &&
-      owsHost.includes("/geoserver") &&
-      !owsHost.endsWith("/wms")
-    ) {
-      owsHost += "/wms";
-    }
-    if (this.servicio === "wmts") {
-      owsHost += "/gwc/service/wmts";
-    }
-
-    return owsHost;
+    return normalizeGeoserviceBaseUrl(this.host, this.servicio);
   }
 }
 
@@ -165,7 +502,8 @@ class CapaMapserver extends Capa {
     if (this.host == null) {
       return "";
     }
-    return this.host + "?";
+    const normalized = normalizeGeoserviceBaseUrl(this.host, this.servicio);
+    return normalized.includes("?") ? normalized : `${normalized}?`;
   }
 }
 
@@ -202,10 +540,12 @@ class ImpresorItemHTML extends Impresor {
         lyr.legendURL === ""
       ) {
         if (lyr.servicio === "wms") {
-          lyr.legendURL =
-            lyr.host +
-            "?service=WMS&request=GetLegendGraphic&format=image%2Fpng&version=1.1.1&layer=" +
-            lyr.nombre;
+          lyr.legendURL = buildLegendGraphicUrl(
+            lyr.host,
+            lyr.servicio,
+            "1.1.1",
+            lyr.nombre,
+          );
         } else {
           lyr.legendURL = item.legendImg || ERROR_IMG;
         }
@@ -707,6 +1047,7 @@ class LayersInfo {
   constructor() {
     this.allowed_layers = null;
     this.customized_layers = null;
+    this._fallbackMatchedLayers = new Set();
   }
 
   setAllowebLayers(allowed) {
@@ -717,17 +1058,132 @@ class LayersInfo {
     this.customized_layers = customized_layers;
   }
 
+  resolveConfiguredLayerKey(layerName, keys = []) {
+    if (!layerName || !Array.isArray(keys) || keys.length === 0) {
+      return { matched: false, key: null, usedFallback: false };
+    }
+    if (keys.includes(layerName)) {
+      return { matched: true, key: layerName, usedFallback: false };
+    }
+    const hasPrefix = layerName.includes(":");
+    const strippedTarget = stripLayerPrefix(layerName);
+    const fallbackKey = keys.find((candidate) => {
+      if (typeof candidate !== "string" || !candidate) return false;
+      if (!hasPrefix && candidate.includes(":")) {
+        return stripLayerPrefix(candidate) === layerName;
+      }
+      if (hasPrefix && !candidate.includes(":")) {
+        return strippedTarget === candidate;
+      }
+      return false;
+    });
+    if (fallbackKey) {
+      return { matched: true, key: fallbackKey, usedFallback: true };
+    }
+    return { matched: false, key: null, usedFallback: false };
+  }
+
+  _logPrefixFallbackOnce(layerName, matchedKey) {
+    if (!this._fallbackMatchedLayers) {
+      this._fallbackMatchedLayers = new Set();
+    }
+    const cacheKey = `${layerName}->${matchedKey}`;
+    if (this._fallbackMatchedLayers.has(cacheKey)) {
+      return;
+    }
+    this._fallbackMatchedLayers.add(cacheKey);
+    const serviceLabel = String(this.service || "OWS").toUpperCase();
+    console.info(
+      `[Geoservicio ${serviceLabel}] Capa "${layerName}" en "${this.name || this.section}" (sección: "${this.section}") coincidió sin prefijo de workspace con la configuración "${matchedKey}".`,
+    );
+  }
+
+  getCustomizedLayerConfig(layer_name) {
+    const map = this.customized_layers || this.customizedLayers || null;
+    if (!map || !layer_name) {
+      return null;
+    }
+    const resolved = this.resolveConfiguredLayerKey(
+      layer_name,
+      Object.keys(map),
+    );
+    return resolved.matched ? map[resolved.key] : null;
+  }
+
+  getLayerIcon(layer_name) {
+    if (!this.icons || !layer_name) {
+      return null;
+    }
+    const resolved = this.resolveConfiguredLayerKey(
+      layer_name,
+      Object.keys(this.icons),
+    );
+    return resolved.matched ? this.icons[resolved.key] : null;
+  }
+
   isAllowedLayer(layer_name) {
+    if (!layer_name) {
+      return false;
+    }
     if (this.allowed_layers != null) {
-      return this.allowed_layers.includes(layer_name);
+      const resolved = this.resolveConfiguredLayerKey(
+        layer_name,
+        this.allowed_layers,
+      );
+      if (resolved.matched && resolved.usedFallback) {
+        this._logPrefixFallbackOnce(layer_name, resolved.key);
+      }
+      return resolved.matched;
     }
     if (this.customized_layers != null) {
-      return Object.prototype.hasOwnProperty.call(
-        this.customized_layers,
+      const resolved = this.resolveConfiguredLayerKey(
         layer_name,
+        Object.keys(this.customized_layers),
       );
+      if (resolved.matched && resolved.usedFallback) {
+        this._logPrefixFallbackOnce(layer_name, resolved.key);
+      }
+      return resolved.matched;
     }
     return true;
+  }
+
+  getMissingAllowedLayers(matchedLayerNames = []) {
+    if (!Array.isArray(this.allowed_layers) || this.allowed_layers.length === 0) {
+      return [];
+    }
+    return this.allowed_layers.filter(
+      (allowed) =>
+        !this.resolveConfiguredLayerKey(allowed, matchedLayerNames).matched,
+    );
+  }
+
+  getConfiguredFallbackLayerNames() {
+    if (Array.isArray(this.allowed_layers) && this.allowed_layers.length > 0) {
+      return this.allowed_layers.filter(
+        (name) => typeof name === "string" && name.trim() !== "",
+      );
+    }
+    const customizedMap = this.customized_layers || this.customizedLayers || null;
+    if (customizedMap && typeof customizedMap === "object") {
+      return Object.keys(customizedMap).filter(
+        (name) => typeof name === "string" && name.trim() !== "",
+      );
+    }
+    return [];
+  }
+
+  logMissingAllowedLayers(matchedLayerNames = [], loadedViaFallback = false) {
+    const missing = this.getMissingAllowedLayers(matchedLayerNames);
+    if (missing.length > 0) {
+      const serviceLabel = String(this.service || "OWS").toUpperCase();
+      const suffix = loadedViaFallback
+        ? " Se cargaron por fallback desde la configuración (posiblemente estén marcadas como no anunciadas / Advertised=false en el servidor)."
+        : "";
+      console.warn(
+        `[Geoservicio ${serviceLabel}] En "${this.name || this.section}" (sección: "${this.section}", host: ${this.host}), las siguientes capas configuradas en allowed_layers no figuran en el GetCapabilities del servidor: ${missing.join(", ")}.${suffix}`,
+      );
+    }
   }
 
   getDirectChildren(element, localName) {
@@ -794,7 +1250,9 @@ class LayersInfo {
   parseXmlDocument(responseText) {
     const xmlDoc = new DOMParser().parseFromString(responseText, "text/xml");
     if (this.getFirstDescendant(xmlDoc, "parsererror")) {
-      throw new Error("Invalid GetCapabilities XML response");
+      const error = new Error("Invalid GetCapabilities XML response");
+      error.code = "INVALID_XML";
+      throw error;
     }
     return xmlDoc;
   }
@@ -864,27 +1322,17 @@ class LayersInfo {
   }
 
   formatLayerTitle(layer_name, layer_title) {
-    if (this.customized_layers == null) {
-      return layer_title;
-    }
-    if (
-      this.customized_layers[layer_name] &&
-      this.customized_layers[layer_name]["new_title"]
-    ) {
-      return this.customized_layers[layer_name]["new_title"];
+    const customized = this.getCustomizedLayerConfig(layer_name);
+    if (customized && customized["new_title"]) {
+      return customized["new_title"];
     }
     return layer_title;
   }
 
   formatLayerAbstract(layer_name, layer_abstract) {
-    if (this.customized_layers == null) {
-      return layer_abstract;
-    }
-    if (
-      this.customized_layers[layer_name] &&
-      this.customized_layers[layer_name]["new_abstract"]
-    ) {
-      return this.customized_layers[layer_name]["new_abstract"];
+    const customized = this.getCustomizedLayerConfig(layer_name);
+    if (customized && customized["new_abstract"]) {
+      return customized["new_abstract"];
     }
     return layer_abstract;
   }
@@ -955,6 +1403,86 @@ class LayersInfoWMS extends LayersInfo {
     );
   }
 
+  _getLogContext(url = "") {
+    return {
+      service: this.service,
+      section: this.section,
+      name: this.name,
+      host: this.host,
+      url: url || this.getCapabilitiesUrl(),
+      allowedLayers: this.allowed_layers,
+    };
+  }
+
+  getCapabilitiesUrl() {
+    return buildCapabilitiesUrl(this.host, this.service, this.version);
+  }
+
+  _buildConfiguredFallbackItems(
+    gestorMenu,
+    impresorItem,
+    listType,
+    layerNames = null,
+  ) {
+    const names = Array.isArray(layerNames)
+      ? layerNames
+      : this.getConfiguredFallbackLayerNames();
+    const safeIdSuffix = (name) =>
+      typeof clearSpecialChars === "function"
+        ? clearSpecialChars(name)
+        : String(name || "").replace(/[^a-zA-Z0-9_-]/g, "");
+
+    return names
+      .filter((name) => typeof name === "string" && name.trim() !== "")
+      .map((layerName) => {
+        const customized = this.getCustomizedLayerConfig(layerName);
+        const iTitle = customized?.new_title || layerName;
+        const iAbstract = customized?.new_abstract || "";
+        const keywords =
+          customized?.new_keywords
+            ?.split(",")
+            .map((keyword) => keyword.trim())
+            .filter(Boolean) || [];
+        const legendURL =
+          this.getLayerIcon(layerName) || customized?.legend || null;
+
+        const capa = this._createCapaObject(
+          layerName,
+          iTitle,
+          null,
+          null,
+          null,
+          null,
+          null,
+          keywords,
+          null,
+          legendURL,
+          {
+            abstract: iAbstract,
+            keywords,
+            fallbackFromConfig: true,
+          },
+        );
+
+        const item = new Item(
+          capa.nombre,
+          `${this.section}${safeIdSuffix(capa.nombre)}`,
+          keywords,
+          iAbstract,
+          capa.titulo,
+          capa,
+          this.getCallback(),
+          null,
+          legendURL,
+          listType,
+        );
+        item.setLegendImgPreformatted(gestorMenu.getLegendImgPath());
+        item.setImpresor(impresorItem);
+        gestorMenu.setAvailableLayer(layerName);
+        return item;
+      });
+  }
+
   /**
    * Parses the request to fetch and process WMS capabilities,
    * creating menu items based on the available layers.
@@ -962,46 +1490,43 @@ class LayersInfoWMS extends LayersInfo {
    * @param {Object} gestorMenu - The menu manager object responsible for handling layers.
    */
   _parseRequest(gestorMenu) {
-    const {
-      itemGroupPrinter: impresorGroup,
-      tab,
-      host,
-      service,
-      version,
-      type,
-      icons,
-      section,
-      weight,
-      short_abstract,
-    } = this;
+    const { itemGroupPrinter: impresorGroup, tab } = this;
     const impresorItem = new ImpresorItemHTML();
 
     // Default listType to null if not provided
     const listType = tab.listType || null;
 
-    // Construct the URL for fetching WMS capabilities
-    const serviceParams = `?service=${service.toUpperCase()}&version=${version}&request=GetCapabilities`;
-    const hostUrl = `${this.getHostOWS()}${serviceParams}`;
+    // Construct the normalized URL for fetching WMS capabilities
+    const hostUrl = this.getCapabilitiesUrl();
 
-    return fetch(hostUrl)
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `GetCapabilities request failed: ${response.status} ${response.statusText}`,
-          );
-        }
-        return response.text();
-      })
-      .then((responseText) => {
+    return fetchCapabilitiesWithRetry(hostUrl, {
+      context: this._getLogContext(hostUrl),
+    })
+      .then(({ text: responseText }) => {
         const xmlDoc = this.parseXmlDocument(responseText);
+        const ogcError = extractOgcExceptionMessage(xmlDoc);
+        if (ogcError) {
+          const error = new Error(`OGC ServiceException: ${ogcError}`);
+          error.code = "OGC_EXCEPTION";
+          error.ogcMessage = ogcError;
+          throw error;
+        }
         const capability = this.getFirstDescendant(xmlDoc, "Capability");
         const rootLayer = this.getDirectChild(capability, "Layer");
+        if (!capability || !rootLayer) {
+          const error = new Error(
+            "Invalid GetCapabilities XML response: missing Capability/Layer",
+          );
+          error.code = "INVALID_XML";
+          throw error;
+        }
         this.serviceMetadata = this._parseWmsServiceMetadata(
           xmlDoc,
           capability,
           rootLayer,
         );
 
+        const matchedLayerNames = [];
         const capaInfoList = this.getDescendants(rootLayer, "Layer")
           .filter((layer) => {
             const hasNestedLayers =
@@ -1012,7 +1537,11 @@ class LayersInfoWMS extends LayersInfo {
             const iName = this.getElementText(
               this.getDirectChild(layer, "Name"),
             );
-            return this.isAllowedLayer(iName);
+            if (!this.isAllowedLayer(iName)) {
+              return false;
+            }
+            matchedLayerNames.push(iName);
+            return true;
           })
           .map((layer, index) =>
             this._createMenuItem(
@@ -1025,6 +1554,21 @@ class LayersInfoWMS extends LayersInfo {
           )
           .filter((item) => item !== null);
 
+        const missingAllowed = this.getMissingAllowedLayers(matchedLayerNames);
+        if (missingAllowed.length > 0) {
+          const fallbackItems = this._buildConfiguredFallbackItems(
+            gestorMenu,
+            impresorItem,
+            listType,
+            missingAllowed,
+          );
+          capaInfoList.push(...fallbackItems);
+          this.logMissingAllowedLayers(
+            matchedLayerNames,
+            fallbackItems.length > 0,
+          );
+        }
+
         this._createAndAddItemGroup(
           gestorMenu,
           impresorGroup,
@@ -1034,7 +1578,31 @@ class LayersInfoWMS extends LayersInfo {
         );
       })
       .catch((error) => {
-        console.error("Error loading capabilities:", error);
+        logGeoserviceFailure(this._getLogContext(hostUrl), error);
+        const configuredNames = this.getConfiguredFallbackLayerNames();
+        if (configuredNames.length > 0) {
+          const fallbackItems = this._buildConfiguredFallbackItems(
+            gestorMenu,
+            impresorItem,
+            listType,
+            configuredNames,
+          );
+          const serviceLabel = String(this.service || "OWS").toUpperCase();
+          console.warn(
+            `[Geoservicio ${serviceLabel}] Pese al fallo de GetCapabilities en "${this.name || this.section}" (sección: "${this.section}"), se cargaron por fallback desde la configuración las capas: ${configuredNames.join(", ")}.`,
+          );
+          this._createAndAddItemGroup(
+            gestorMenu,
+            impresorGroup,
+            "",
+            this.short_abstract || "",
+            fallbackItems,
+          );
+          return;
+        }
+
+        this._executed = false;
+        this._loadPromise = null;
         if (gestorMenu.getLazyInitialization()) {
           gestorMenu.removeLazyInitLayerInfoCounter(
             `${ItemGroupPrefix}${this.section}`,
@@ -1045,6 +1613,12 @@ class LayersInfoWMS extends LayersInfo {
             )
           ) {
             gestorMenu.printOnlySection(this.section);
+          }
+        } else {
+          gestorMenu.addLayerInfoCounter();
+          if (gestorMenu.finishLayerInfo()) {
+            gestorMenu.printMenu();
+            gestorMenu.markAllLayersAsLoaded();
           }
         }
       });
@@ -1311,10 +1885,7 @@ class LayersInfoWMS extends LayersInfo {
       );
       const iTitle = this.formatLayerTitle(iName, advertisedTitle);
       const iAbstract = this.formatLayerAbstract(iName, advertisedAbstract);
-      const customizedLayer =
-        this.customized_layers?.[iName] ||
-        this.customizedLayers?.[iName] ||
-        null;
+      const customizedLayer = this.getCustomizedLayerConfig(iName);
       const advertisedKeywords = this.getDescendants(
         this.getDirectChild(layer, "KeywordList"),
         "Keyword",
@@ -1331,7 +1902,7 @@ class LayersInfoWMS extends LayersInfo {
       );
       const styles = this._parseWmsStyles(layer, rootLayer);
       const legendURL =
-        this.icons?.[iName] ||
+        this.getLayerIcon(iName) ||
         customizedLayer?.legend ||
         styles.find((style) => style.legendURL)?.legendURL ||
         null;
@@ -1444,7 +2015,7 @@ class LayersInfoWMS extends LayersInfo {
       return item;
     } catch (err) {
       console.error(
-        `Error processing layer '${layer.querySelector("Name")?.textContent || ""}':`,
+        `Error processing layer '${this.getElementText(this.getDirectChild(layer, "Name"))}':`,
         err,
       );
       // Return null for failed items
@@ -1600,30 +2171,31 @@ class LayersInfoWMS extends LayersInfo {
     }
 
     // Load geoserver Capabilities, if success Create menu and append to DOM
+    const hostUrl = thisObj.getCapabilitiesUrl();
     try {
-      const response = await fetch(
-        thisObj.getHostOWS() +
-        "?service=" +
-        thisObj.service.toUpperCase() +
-        "&version=" +
-        thisObj.version +
-        "&request=GetCapabilities",
-      );
-      if (!response.ok) {
-        throw new Error(`GetCapabilities returned HTTP ${response.status}`);
-      }
-      const capabilitiesDocument = new DOMParser().parseFromString(
-        await response.text(),
-        "application/xml",
-      );
-      if (capabilitiesDocument.querySelector("parsererror")) {
-        throw new Error("Invalid GetCapabilities XML response");
+      const { text: responseText } = await fetchCapabilitiesWithRetry(hostUrl, {
+        context: thisObj._getLogContext(hostUrl),
+      });
+      const capabilitiesDocument = thisObj.parseXmlDocument(responseText);
+      const ogcError = extractOgcExceptionMessage(capabilitiesDocument);
+      if (ogcError) {
+        const error = new Error(`OGC ServiceException: ${ogcError}`);
+        error.code = "OGC_EXCEPTION";
+        error.ogcMessage = ogcError;
+        throw error;
       }
       const elementsByName = (root, name) =>
         Array.from(root?.getElementsByTagName("*") || []).filter(
           (element) => element.localName.toLowerCase() === name.toLowerCase(),
         );
         var capability = elementsByName(capabilitiesDocument, "capability")[0];
+        if (!capability) {
+          const error = new Error(
+            "Invalid GetCapabilities XML response: missing Capability",
+          );
+          error.code = "INVALID_XML";
+          throw error;
+        }
         var keywordHtml = elementsByName(capabilitiesDocument, "keyword");
         var keyword = "";
         if (keywordHtml.length > 0) {
@@ -1638,11 +2210,13 @@ class LayersInfoWMS extends LayersInfo {
         var capas_info = capas_layer.slice(1);
 
         var items = new Array();
+        var matchedLayerNames = [];
 
         // create an object with all layer info for each layer
         capas_info.forEach(function (i, index) {
           var iName = elementsByName(i, "name")[0]?.textContent;
           if (thisObj.isAllowedLayer(iName)) {
+            matchedLayerNames.push(iName);
             var iTitle = elementsByName(i, "title")[0]?.textContent;
             iTitle = thisObj.formatLayerTitle(iName, iTitle);
             var iAbstract = elementsByName(i, "abstract")[0]?.textContent;
@@ -1731,6 +2305,8 @@ class LayersInfoWMS extends LayersInfo {
           }
         });
 
+        thisObj.logMissingAllowedLayers(matchedLayerNames);
+
         var groupAux;
         try {
           var groupAux = new ItemGroup(
@@ -1797,32 +2373,33 @@ class LayersInfoWMS extends LayersInfo {
         return;
     } catch (error) {
       thisObj._executed = false;
+      thisObj._loadPromise = null;
+      logGeoserviceFailure(thisObj._getLogContext(hostUrl), error);
       if (_gestorMenu.getLazyInitialization() == true) {
         _gestorMenu.removeLazyInitLayerInfoCounter(
           ItemGroupPrefix + thisObj.section,
         );
+        if (
+          _gestorMenu.finishLazyInitLayerInfo(
+            ItemGroupPrefix + thisObj.section,
+          )
+        ) {
+          _gestorMenu.printOnlySection(thisObj.section);
+        }
+      } else {
+        _gestorMenu.addLayerInfoCounter();
+        if (_gestorMenu.finishLayerInfo()) {
+          _gestorMenu.printMenu();
+          _gestorMenu.markAllLayersAsLoaded();
+        }
       }
       const newComboList = document.getElementById("NEW-wms-combo-list");
       if (newComboList) newComboList.innerHTML = "";
-      console.error("Unable to load legacy service capabilities:", error);
     }
   }
 
   getHostOWS() {
-    //Define GetCapabilities host endpoint
-    /* var host = this.host + '/ows';
-        if (this.type == 'wmslayer_mapserver') {
-            host = this.host;
-        } */
-    let host = this.host;
-    if (
-      this.service === "wms" &&
-      host.includes("/geoserver") &&
-      !host.endsWith("/wms")
-    ) {
-      host += "/wms";
-    }
-    return host;
+    return normalizeGeoserviceBaseUrl(this.host, this.service);
   }
 
   getCallback() {
@@ -1897,31 +2474,129 @@ class LayersInfoWMTS extends LayersInfoWMS {
     );
   }
 
+  getCapabilitiesUrl() {
+    return buildCapabilitiesUrl(
+      this.host,
+      this.service || "wmts",
+      this.version,
+    );
+  }
+
+  _buildConfiguredFallbackItems(
+    _gestorMenu,
+    impresorItem,
+    layerNames = null,
+  ) {
+    const names = Array.isArray(layerNames)
+      ? layerNames
+      : this.getConfiguredFallbackLayerNames();
+    const safeIdSuffix = (name) =>
+      typeof clearSpecialChars === "function"
+        ? clearSpecialChars(name)
+        : String(name || "").replace(/[^a-zA-Z0-9_-]/g, "");
+
+    return names
+      .filter((name) => typeof name === "string" && name.trim() !== "")
+      .map((layerName) => {
+        const customized = this.getCustomizedLayerConfig(layerName);
+        const iTitle = customized?.new_title || layerName;
+        const iAbstract = customized?.new_abstract || "";
+        const keywords =
+          customized?.new_keywords
+            ?.split(",")
+            .map((keyword) => keyword.trim())
+            .filter(Boolean) || [];
+        const legendURL =
+          this.getLayerIcon(layerName) || customized?.legend || null;
+
+        const capa = new Capa(
+          layerName,
+          iTitle,
+          "CRS:84",
+          this.host,
+          this.service,
+          this.version,
+          this.feature_info_format,
+          keywords,
+          null,
+          null,
+          null,
+          null,
+          null,
+          legendURL,
+          {
+            abstract: iAbstract,
+            keywords,
+            fallbackFromConfig: true,
+          },
+        );
+
+        const item = new Item(
+          capa.nombre,
+          `${this.section}${safeIdSuffix(capa.nombre)}`,
+          keywords,
+          iAbstract,
+          capa.titulo,
+          capa,
+          this.getCallback(),
+          null,
+          legendURL,
+          this.tab?.listType || null,
+        );
+        item.setLegendImgPreformatted(_gestorMenu.getLegendImgPath());
+        item.setImpresor(impresorItem);
+        _gestorMenu.setAvailableLayer(layerName);
+        _gestorMenu.setAvailableWmtsLayer(layerName);
+        return item;
+      });
+  }
+
   _parseRequest(_gestorMenu) {
     const impresorGroup = this.itemGroupPrinter;
     const impresorItem = new ImpresorItemHTML();
-    const serviceParams = `?service=${this.service}&version=${this.version}&request=GetCapabilities`;
-    const host = this.getHost() + serviceParams;
-    return fetch(host)
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `GetCapabilities request failed: ${response.status} ${response.statusText}`,
-          );
-        }
-        return response.text();
-      })
-      .then((responseText) => {
+    const host = this.getCapabilitiesUrl();
+    return fetchCapabilitiesWithRetry(host, {
+      context: this._getLogContext(host),
+    })
+      .then(({ text: responseText }) => {
         const xmlDoc = this.parseXmlDocument(responseText);
+        const ogcError = extractOgcExceptionMessage(xmlDoc);
+        if (ogcError) {
+          const error = new Error(`OGC ServiceException: ${ogcError}`);
+          error.code = "OGC_EXCEPTION";
+          error.ogcMessage = ogcError;
+          throw error;
+        }
         const contents = this.getFirstDescendant(xmlDoc, "Contents");
+        if (!contents) {
+          const error = new Error(
+            "Invalid WMTS GetCapabilities XML response: missing Contents",
+          );
+          error.code = "INVALID_XML";
+          throw error;
+        }
         this.serviceMetadata = this.parseOwsServiceMetadata(xmlDoc);
         this.serviceMetadata.version =
           xmlDoc.documentElement.getAttribute("version") || this.version;
+        const matchedLayerNames = [];
         const items = this.getDirectChildren(contents, "Layer")
           .map((layer, index) =>
-            this._createWmtsMenuItem(layer, index, impresorItem),
+            this._createWmtsMenuItem(layer, index, impresorItem, matchedLayerNames),
           )
           .filter(Boolean);
+        const missingAllowed = this.getMissingAllowedLayers(matchedLayerNames);
+        if (missingAllowed.length > 0) {
+          const fallbackItems = this._buildConfiguredFallbackItems(
+            _gestorMenu,
+            impresorItem,
+            missingAllowed,
+          );
+          items.push(...fallbackItems);
+          this.logMissingAllowedLayers(
+            matchedLayerNames,
+            fallbackItems.length > 0,
+          );
+        }
         this._createAndAddItemGroup(
           _gestorMenu,
           impresorGroup,
@@ -1931,7 +2606,30 @@ class LayersInfoWMTS extends LayersInfoWMS {
         );
       })
       .catch((error) => {
-        console.error("Error loading capabilities:", error);
+        logGeoserviceFailure(this._getLogContext(host), error);
+        const configuredNames = this.getConfiguredFallbackLayerNames();
+        if (configuredNames.length > 0) {
+          const fallbackItems = this._buildConfiguredFallbackItems(
+            _gestorMenu,
+            impresorItem,
+            configuredNames,
+          );
+          const serviceLabel = String(this.service || "WMTS").toUpperCase();
+          console.warn(
+            `[Geoservicio ${serviceLabel}] Pese al fallo de GetCapabilities en "${this.name || this.section}" (sección: "${this.section}"), se cargaron por fallback desde la configuración las capas: ${configuredNames.join(", ")}.`,
+          );
+          this._createAndAddItemGroup(
+            _gestorMenu,
+            impresorGroup,
+            "",
+            this.short_abstract || "",
+            fallbackItems,
+          );
+          return;
+        }
+
+        this._executed = false;
+        this._loadPromise = null;
         if (_gestorMenu.getLazyInitialization()) {
           _gestorMenu.removeLazyInitLayerInfoCounter(
             ItemGroupPrefix + this.section,
@@ -1943,21 +2641,27 @@ class LayersInfoWMTS extends LayersInfoWMS {
           ) {
             _gestorMenu.printOnlySection(this.section);
           }
+        } else {
+          _gestorMenu.addLayerInfoCounter();
+          if (_gestorMenu.finishLayerInfo()) {
+            _gestorMenu.printMenu();
+            _gestorMenu.markAllLayersAsLoaded();
+          }
         }
       });
   }
 
-  _createWmtsMenuItem(layer, index, impresorItem) {
+  _createWmtsMenuItem(layer, index, impresorItem, matchedLayerNames = null) {
     const iName = this.getElementText(
       this.getDirectChild(layer, "Identifier"),
     );
     if (!iName || !this.isAllowedLayer(iName)) {
       return null;
     }
-    const customizedLayer =
-      this.customized_layers?.[iName] ||
-      this.customizedLayers?.[iName] ||
-      null;
+    if (Array.isArray(matchedLayerNames)) {
+      matchedLayerNames.push(iName);
+    }
+    const customizedLayer = this.getCustomizedLayerConfig(iName);
     const advertisedTitle = this.getElementText(
       this.getDirectChild(layer, "Title"),
     );
@@ -2012,7 +2716,7 @@ class LayersInfoWMTS extends LayersInfoWMS {
       };
     });
     const legendURL =
-      this.icons?.[iName] ||
+      this.getLayerIcon(iName) ||
       customizedLayer?.legend ||
       styles.find((style) => style.isDefault && style.legendURL)?.legendURL ||
       styles.find((style) => style.legendURL)?.legendURL ||
@@ -2156,13 +2860,7 @@ class LayersInfoWMTS extends LayersInfoWMS {
   }
 
   getHost() {
-    /* //Define GetCapabilities host endpoint
-        var host = this.host + '/gwc/service/wmts'; */
-    let host = this.host;
-    if (host.includes("/geoserver") && !host.endsWith("/wmts")) {
-      host += "/gwc/service/wmts";
-    }
-    return host;
+    return normalizeGeoserviceBaseUrl(this.host, this.service || "wmts");
   }
 
   getCallback() {
