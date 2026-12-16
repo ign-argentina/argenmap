@@ -105,12 +105,14 @@ function createMockXmlParser(xmlResponses = {}) {
 
 function createEntitiesContext({
   fetchImpl,
+  imageImpl,
   xmlResponses = {},
   withUrl = true,
   withTimers = true,
   withAbortController = true,
 } = {}) {
   const logs = { info: [], warn: [], error: [] };
+  const userMessages = [];
   const mockElements = new Map();
 
   const makeEl = (tag = "div", id = "") => ({
@@ -140,6 +142,12 @@ function createEntitiesContext({
       warn: (...args) => logs.warn.push(args.map(String).join(" ")),
       error: (...args) => logs.error.push(args.map(String).join(" ")),
     },
+    UserMessage: class MockUserMessage {
+      constructor(message, isTemporary = true, type = "information", options = {}) {
+        userMessages.push({ message, isTemporary, type, options });
+      }
+    },
+    Image: imageImpl,
     fetch: fetchImpl || (async () => ({ ok: true, status: 200, text: async () => "{}" })),
     DOMParser: createMockXmlParser(xmlResponses),
     URL: withUrl ? URL : undefined,
@@ -179,9 +187,13 @@ function createEntitiesContext({
   vm.runInContext(
     `${entitiesSource}
     globalThis.exports = {
+      GEOSERVICE_CAPABILITIES_TIMEOUT_MS,
+      GEOSERVICE_LAYER_PROBE_TIMEOUT_MS,
       normalizeGeoserviceBaseUrl,
       buildCapabilitiesUrl,
       buildLegendGraphicUrl,
+      buildGetMapProbeUrl,
+      probeWmsLayerAvailability,
       stripLayerPrefix,
       extractOgcExceptionMessage,
       classifyGeoserviceError,
@@ -207,7 +219,7 @@ function createEntitiesContext({
     ctx.gestorMenu = gm;
     return gm;
   };
-  return { ctx, logs, setGestorMenu, ...ctx.exports };
+  return { ctx, logs, userMessages, mockElements, setGestorMenu, ...ctx.exports };
 }
 
 function makeMockGestorMenu({ lazy = true } = {}) {
@@ -230,7 +242,17 @@ function makeMockGestorMenu({ lazy = true } = {}) {
     getItemsGroupDOM: () => ({ insertAdjacentHTML() {}, appendChild() {} }),
     getLegendImgPath: () => "legends/",
     addItemGroup(group) {
-      addedGroups[group.seccion] = group;
+      if (!addedGroups[group.seccion]) {
+        addedGroups[group.seccion] = group;
+        return;
+      }
+      const existingGroup = addedGroups[group.seccion];
+      const offset = Object.keys(existingGroup.itemsComposite).length + 1;
+      for (const key of Object.keys(group.itemsComposite)) {
+        const item = group.itemsComposite[key];
+        item.seccion += offset;
+        existingGroup.setItem(item);
+      }
     },
     setAvailableLayer(name) {
       availableLayers.push(name);
@@ -498,14 +520,19 @@ console.log("  [OK] 3. Reintento automatico tras fallo transitorio");
 
 // =========================================================================
 // 4. Definitive failure after retry:
-//    - Caso B: Service WITH allowed_layers/customize_layers -> logs error + loads fallback
-//    - Caso C: Service WITHOUT allowed_layers/customize_layers -> logs error, _executed=false, counters finish
+//    - Caso B: Service WITH allowed_layers/customize_layers where GetMap probes also fail -> NO fallback layers, notifies user, resets _executed
+//    - Caso C: Service WITHOUT allowed_layers/customize_layers -> logs error, notifies user, _executed=false, counters finish
 // =========================================================================
 {
-  let calls = 0;
-  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, setGestorMenu } = createEntitiesContext({
-    fetchImpl: async () => {
-      calls++;
+  let capCalls = 0;
+  let probeCalls = 0;
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: async (url) => {
+      if (url.includes("request=GetMap")) {
+        probeCalls++;
+      } else {
+        capCalls++;
+      }
       return { ok: false, status: 503, statusText: "Service Unavailable", text: async () => "" };
     },
   });
@@ -539,9 +566,12 @@ console.log("  [OK] 3. Reintento automatico tras fallo transitorio");
   });
 
   await infoWithConfig.get(gmWithConfig);
-  assert.equal(calls, 2, "HTTP 503 should retry once (2 total attempts)");
-  assert.equal(infoWithConfig._executed, true, "Service loaded via config fallback stays executed");
-  assert.equal(gmWithConfig._state().menuPrinted, 1, "Non-lazy printMenu fires after fallback");
+  assert.equal(capCalls, 2, "HTTP 503 GetCapabilities should retry once (2 total attempts)");
+  assert.equal(probeCalls, 1, "Fallback probe checks configured layer via GetMap");
+  assert.equal(infoWithConfig._executed, false, "Failed service resets _executed when GetMap probes also fail");
+  assert.equal(gmWithConfig.items.transporte, undefined, "No fallback layers created when GetMap fails");
+  assert.deepEqual(gmWithConfig._state().availableLayers, [], "Unavailable layers must not enter availableLayers");
+  assert.equal(gmWithConfig._state().menuPrinted, 1, "Non-lazy printMenu fires after failure");
   assert.equal(gmWithConfig._state().allLoadedMarked, 1);
   assert.equal(logs.error.length, 1);
   assert.match(logs.error[0], /Vialidad Nacional/);
@@ -549,23 +579,15 @@ console.log("  [OK] 3. Reintento automatico tras fallo transitorio");
   assert.match(logs.error[0], /dnv:Puentes_2025/);
   assert.match(logs.error[0], /tras 2 intento\(s\)/);
   assert.match(logs.error[0], /HTTP 503/);
-  assert.ok(
-    logs.warn.some((m) => m.includes("se cargaron por fallback") && m.includes("dnv:Puentes_2025")),
-    "Logs fallback warning when loading declared layers after GetCapabilities failure",
-  );
-  const fallbackItems = Object.values(gmWithConfig.items.transporte.itemsComposite);
-  assert.equal(fallbackItems.length, 1);
-  assert.equal(fallbackItems[0].capa.nombre, "dnv:Puentes_2025");
-  assert.equal(fallbackItems[0].titulo, "Puente");
-  assert.equal(
-    fallbackItems[0].capa.getHostWMS(),
-    "https://sigvial.vialidad.gob.ar/geoserver/dnv/ows",
-  );
+  assert.equal(userMessages.length, 1, "Notifies user when service and probes fail");
+  assert.equal(userMessages[0].type, "error");
+  assert.match(userMessages[0].message, /Vialidad Nacional/);
+  assert.match(userMessages[0].message, /No hubo respuesta|no están disponibles/i);
 }
 {
   // Caso C: Servicio SIN allowed_layers ni customize_layers en modo no-lazy
   let calls = 0;
-  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, setGestorMenu } = createEntitiesContext({
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
     fetchImpl: async () => {
       calls++;
       return { ok: false, status: 503, statusText: "Service Unavailable", text: async () => "" };
@@ -600,15 +622,18 @@ console.log("  [OK] 3. Reintento automatico tras fallo transitorio");
   assert.equal(logs.error.length, 1);
   assert.match(logs.error[0], /SEGEMAR Organismos/);
   assert.match(logs.error[0], /todas las capas del servicio/);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "error");
+  assert.match(userMessages[0].message, /SEGEMAR Organismos/);
 }
-console.log("  [OK] 4. Mensaje claro, fallback con capas declaradas y cierre de contadores sin capas");
+console.log("  [OK] 4. Sin capas fallback tras fallo definitivo, aviso al usuario y cierre de contadores");
 
 // =========================================================================
-// 5. Non-retryable HTTP 404 (1 attempt only)
+// 5. Non-retryable HTTP 404 (1 attempt only) + user notification
 // =========================================================================
 {
   let calls = 0;
-  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, setGestorMenu } = createEntitiesContext({
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
     fetchImpl: async () => {
       calls++;
       return { ok: false, status: 404, statusText: "Not Found", text: async () => "" };
@@ -636,18 +661,36 @@ console.log("  [OK] 4. Mensaje claro, fallback con capas declaradas y cierre de 
   assert.equal(calls, 1, "HTTP 404 must not retry");
   assert.match(logs.error[0], /HTTP 404/);
   assert.deepEqual([...gm._state().printedSections], ["sec404"]);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "error");
+  assert.match(userMessages[0].message, /Servicio 404/);
 }
-console.log("  [OK] 5. Sin reintentos innecesarios en HTTP 404");
+console.log("  [OK] 5. Sin reintentos innecesarios en HTTP 404 y aviso al usuario");
 
 // =========================================================================
-// 6. Timeout via AbortController
+// 6. Timeout via AbortController (15s default, no double wait on timeout, user notice)
 // =========================================================================
 {
-  let calls = 0;
-  const { fetchCapabilitiesWithRetry, clearCapabilitiesCache } = createEntitiesContext({
-    fetchImpl: (_url, init) =>
+  let capCalls = 0;
+  let probeCalls = 0;
+  const {
+    GEOSERVICE_CAPABILITIES_TIMEOUT_MS,
+    GEOSERVICE_LAYER_PROBE_TIMEOUT_MS,
+    fetchCapabilitiesWithRetry,
+    clearCapabilitiesCache,
+    LayersInfoWMS,
+    Tab,
+    ImpresorGrupoHTML,
+    userMessages,
+    setGestorMenu,
+  } = createEntitiesContext({
+    fetchImpl: (url, init) =>
       new Promise((_resolve, reject) => {
-        calls++;
+        if (url.includes("request=GetMap")) {
+          probeCalls++;
+        } else {
+          capCalls++;
+        }
         init.signal.addEventListener("abort", () => {
           const err = new Error("The operation was aborted");
           err.name = "AbortError";
@@ -655,6 +698,16 @@ console.log("  [OK] 5. Sin reintentos innecesarios en HTTP 404");
         });
       }),
   });
+  assert.equal(
+    GEOSERVICE_CAPABILITIES_TIMEOUT_MS,
+    15000,
+    "Default geoservice capabilities timeout should be 15 seconds",
+  );
+  assert.equal(
+    GEOSERVICE_LAYER_PROBE_TIMEOUT_MS,
+    15000,
+    "Per-layer GetMap probe timeout should be 15 seconds",
+  );
   clearCapabilitiesCache();
   await assert.rejects(
     () =>
@@ -665,11 +718,43 @@ console.log("  [OK] 5. Sin reintentos innecesarios en HTTP 404");
         useCache: false,
         context: { service: "wms", name: "Servicio Lento", section: "lento" },
       }),
-    (err) => err.classified?.code === "TIMEOUT" && err.attempts === 2,
+    (err) => err.classified?.code === "TIMEOUT" && err.attempts === 1,
   );
-  assert.equal(calls, 2);
+  assert.equal(capCalls, 1, "Timeout should not retry so it waits 15s total, not 30s");
+
+  // LayersInfoWMS con allowed_layers (ej. sig.energia.gob.ar) donde tanto GetCapabilities como GetMap hacen timeout
+  capCalls = 0;
+  probeCalls = 0;
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-industria-servicios");
+  const energia = new LayersInfoWMS(
+    "https://sig.energia.gob.ar/wmsenergia?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "industria-servicios",
+    10,
+    "Industria y Servicios",
+    "",
+    "text/html",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  energia.setAllowebLayers(["planosbase_concesiones_explotacion", "visor_centrales_unificacion"]);
+  await energia.get(gm);
+  assert.equal(capCalls, 1);
+  assert.equal(probeCalls, 2);
+  assert.equal(energia._executed, false);
+  assert.equal(gm.items["industria-servicios"], undefined, "Timed out layers must not appear in menu");
+  assert.deepEqual(gm._state().availableLayers, []);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "error");
+  assert.match(userMessages[0].message, /No hubo respuesta del servicio/);
+  assert.match(userMessages[0].message, /sig\.energia\.gob\.ar/);
 }
-console.log("  [OK] 6. Manejo de timeout con AbortController y reintento");
+console.log("  [OK] 6. Timeout de 15s con AbortController, sin capas fantasma y aviso al usuario");
 
 // =========================================================================
 // 7. OGC ServiceExceptionReport detection in HTTP 200 response
@@ -678,8 +763,18 @@ console.log("  [OK] 6. Manejo de timeout con AbortController y reintento");
   const ogcXml = JSON.stringify({
     ogcException: "LayerNotDefined: Could not find layer foo:bar",
   });
-  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, setGestorMenu } = createEntitiesContext({
-    fetchImpl: async () => ({ ok: true, status: 200, text: async () => ogcXml }),
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: async (url) => {
+      if (url.includes("request=GetMap")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/vnd.ogc.se_xml; charset=UTF-8" },
+          text: async () => "<ServiceExceptionReport><ServiceException>LayerNotDefined</ServiceException></ServiceExceptionReport>",
+        };
+      }
+      return { ok: true, status: 200, text: async () => ogcXml };
+    },
   });
   const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
   gm.addLazyInitLayerInfoCounter("lista-ogc");
@@ -698,11 +793,15 @@ console.log("  [OK] 6. Manejo de timeout con AbortController y reintento");
     "",
     new ImpresorGrupoHTML(),
   );
+  info.setAllowebLayers(["foo:bar"]);
   await info.get(gm);
   assert.equal(logs.error.length, 1);
   assert.match(logs.error[0], /Excepción OGC del servidor: LayerNotDefined/);
+  assert.equal(gm.items.ogc, undefined, "OGC exception must not inject fallback layers");
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "error");
 }
-console.log("  [OK] 7. Deteccion de ServiceExceptionReport OGC en HTTP 200");
+console.log("  [OK] 7. Deteccion de ServiceExceptionReport OGC en HTTP 200 y aviso al usuario");
 
 // =========================================================================
 // 8. Request deduplication/cache + no caching on failures
@@ -812,16 +911,26 @@ console.log("  [OK] 7. Deteccion de ServiceExceptionReport OGC en HTTP 200");
 console.log("  [OK] 8. Deduplicacion/cache de GetCapabilities y reintento posterior tras fallo");
 
 // =========================================================================
-// 9. Caso A: Configured allowed_layers missing from 200 OK GetCapabilities (e.g. Advertised=false)
-//    -> warns clearly AND creates the layer via config fallback
+// 9. Configured allowed_layers missing from 200 OK GetCapabilities
+//    -> probes via GetMap: keeps working (Advertised=false) layers, excludes broken ones & notifies user
 // =========================================================================
 {
   const xmlPayload = JSON.stringify({
     serviceTitle: "Ambiente",
     layers: [{ name: "bosques:otbn_nacional", title: "OTBN" }],
   });
-  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, setGestorMenu } = createEntitiesContext({
-    fetchImpl: async () => ({ ok: true, status: 200, text: async () => xmlPayload }),
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: async (url) => {
+      if (url.includes("request=GetMap")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/vnd.ogc.se_xml; charset=UTF-8" },
+          text: async () => "<ServiceExceptionReport><ServiceException>LayerNotDefined</ServiceException></ServiceExceptionReport>",
+        };
+      }
+      return { ok: true, status: 200, text: async () => xmlPayload };
+    },
   });
 
   const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
@@ -841,7 +950,7 @@ console.log("  [OK] 8. Deduplicacion/cache de GetCapabilities y reintento poster
     "",
     new ImpresorGrupoHTML(),
   );
-  info.setAllowebLayers(["bosque_nativo:cobertura_bn"]);
+  info.setAllowebLayers(["bosques:otbn_nacional", "bosque_nativo:cobertura_bn"]);
   info.setCustomizedLayers({
     "bosque_nativo:cobertura_bn": {
       new_title: "Área de vegetación natural arbórea cerrada",
@@ -853,22 +962,119 @@ console.log("  [OK] 8. Deduplicacion/cache de GetCapabilities y reintento poster
   await info.get(gm);
   assert.equal(logs.warn.length, 1);
   assert.match(logs.warn[0], /bosque_nativo:cobertura_bn/);
-  assert.match(logs.warn[0], /otros-biota/);
-  assert.match(logs.warn[0], /fallback|Advertised=false/);
+  assert.match(logs.warn[0], /no se incluirán en la lista/);
 
   const items = Object.values(gm.items["otros-biota"].itemsComposite);
-  assert.equal(items.length, 1, "Unadvertised layer must be created via config fallback");
-  assert.equal(items[0].capa.nombre, "bosque_nativo:cobertura_bn");
-  assert.equal(items[0].titulo, "Área de vegetación natural arbórea cerrada");
-  assert.equal(items[0].descripcion, "Área de vegetación natural cubierta por bosque cerrado.");
-  assert.deepEqual([...items[0].palabrasClave], [
-    "Bosque",
-    "vegetación natural",
-    "vegetación nativa",
-  ]);
-  assert.equal(items[0].capa.getHostWMS(), "https://geo.ambiente.gob.ar/geoserver/wms");
+  assert.equal(items.length, 1, "Only layers present in GetCapabilities or verified by GetMap should appear");
+  assert.equal(items[0].capa.nombre, "bosques:otbn_nacional");
+  assert.deepEqual(gm._state().availableLayers, ["bosques:otbn_nacional"]);
+
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "warning");
+  assert.match(userMessages[0].message, /Área de vegetación natural arbórea cerrada/);
+  assert.match(userMessages[0].message, /no está disponible/);
 }
-console.log("  [OK] 9. Fallback desde configuracion y advertencia cuando capa no figura en GetCapabilities");
+{
+  // Subcaso: capa Advertised=false que no figura en GetCapabilities pero responde image/png en GetMap
+  const xmlPayload = JSON.stringify({
+    serviceTitle: "Ambiente",
+    layers: [{ name: "bosques:otbn_nacional", title: "OTBN" }],
+  });
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: async (url) => {
+      if (url.includes("request=GetMap") && url.includes("cobertura_bn")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "image/png" },
+          text: async () => "",
+        };
+      }
+      return { ok: true, status: 200, text: async () => xmlPayload };
+    },
+  });
+
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-otros-biota");
+  const info = new LayersInfoWMS(
+    "https://geo.ambiente.gob.ar/geoserver/wms",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "otros-biota",
+    10,
+    "Biota",
+    "",
+    "application/json",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  info.setAllowebLayers(["bosques:otbn_nacional", "bosque_nativo:cobertura_bn"]);
+  info.setCustomizedLayers({
+    "bosque_nativo:cobertura_bn": {
+      new_title: "Área de vegetación natural arbórea cerrada",
+      new_abstract: "Área de vegetación natural cubierta por bosque cerrado.",
+      new_keywords: "Bosque, vegetación natural",
+    },
+  });
+
+  await info.get(gm);
+  const items = Object.values(gm.items["otros-biota"].itemsComposite);
+  assert.equal(items.length, 2, "Unadvertised layer verified by GetMap is loaded");
+  assert.ok(logs.info.some((m) => m.includes("verificaron y cargaron por GetMap")));
+  assert.equal(userMessages.length, 0);
+}
+{
+  // Caso donde ninguna de las capas configuradas está presente en GetCapabilities ni funciona en GetMap
+  const xmlPayload = JSON.stringify({
+    serviceTitle: "Energía",
+    layers: [{ name: "otra_capa", title: "Otra" }],
+  });
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: async (url) => {
+      if (url.includes("request=GetMap")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/vnd.ogc.se_xml; charset=UTF-8" },
+          text: async () => "<ServiceExceptionReport/>",
+        };
+      }
+      return { ok: true, status: 200, text: async () => xmlPayload };
+    },
+  });
+
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: false }));
+  gm.setLayersInfoTotal(1);
+  const info = new LayersInfoWMS(
+    "https://sig.energia.gob.ar/wmsenergia?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "energia-vacia",
+    10,
+    "Energía",
+    "",
+    "text/html",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  info.setAllowebLayers(["pozos_noconvencionales_shale", "pozos_noconvencionales_tight"]);
+
+  await info.get(gm);
+  assert.equal(gm.items["energia-vacia"], undefined, "No empty group or fake layers created");
+  assert.deepEqual(gm._state().availableLayers, []);
+  assert.equal(gm._state().menuPrinted, 1);
+  assert.equal(logs.warn.length, 1);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "warning");
+  assert.match(userMessages[0].message, /no están disponibles/);
+}
+console.log("  [OK] 9. Capas ausentes en GetCapabilities verificadas por GetMap y notificadas al usuario");
 
 // =========================================================================
 // 10. Combobox (_parseRequest_without_print) and WMTS (_parseRequest)
@@ -912,6 +1118,36 @@ console.log("  [OK] 9. Fallback desde configuracion y advertencia cuando capa no
   assert.equal(logs.error.length, 0);
 }
 {
+  // WMTS failure with allowed_layers must not create fallback layers and must notify user
+  const { LayersInfoWMTS, Tab, ImpresorGrupoHTML, logs, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: async () => ({ ok: false, status: 500, statusText: "Server Error", text: async () => "" }),
+  });
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-wmts-fail");
+  const wmtsFail = new LayersInfoWMTS(
+    "https://wms.ign.gob.ar/geoserver/gwc/service/wmts?",
+    "wmts",
+    "1.0.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "wmts-fail",
+    10,
+    "WMTS Caído",
+    "",
+    "application/json",
+    "wmts",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  wmtsFail.setAllowebLayers(["ign:capabaseargenmap"]);
+  await wmtsFail.get(gm);
+  assert.equal(wmtsFail._executed, false);
+  assert.equal(gm.items["wmts-fail"], undefined);
+  assert.equal(logs.error.length, 1);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "error");
+}
+{
   let calls = 0;
   const comboXml = JSON.stringify({
     serviceTitle: "Vialidad",
@@ -949,6 +1185,412 @@ console.log("  [OK] 9. Fallback desde configuracion y advertencia cuando capa no
   assert.equal(Object.keys(gm.items["combo-vial"].itemsComposite).length, 1);
   assert.equal(logs.error.length, 0);
 }
-console.log("  [OK] 10. Soporte WMTS y Combobox con normalizacion, fallback y reintento");
+{
+  // Combobox failure clears loading spinner and notifies user
+  const { LayersInfoWMS, Tab, ImpresorGroupWMSSelector, mockElements, userMessages, setGestorMenu } =
+    createEntitiesContext({
+      fetchImpl: async () => {
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+    });
+  mockElements.set("NEW-wms-combo-list", { innerHTML: '<div class="loading"></div>' });
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-organismos-secretaria-energia");
+  const comboFail = new LayersInfoWMS(
+    "https://sig.energia.gob.ar/wmsenergia?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Organismos", content: "Organismos", list_type: "combobox" }),
+    "organismos-secretaria-energia",
+    9999,
+    "Secretaría de Energía",
+    "",
+    "application/json",
+    "wms",
+    null,
+    "",
+    new ImpresorGroupWMSSelector(),
+  );
+  await comboFail.get_without_print(gm);
+  assert.equal(comboFail._executed, false);
+  assert.equal(mockElements.get("NEW-wms-combo-list").innerHTML, "");
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "error");
+  assert.match(userMessages[0].message, /Secretaría de Energía/);
+  assert.match(userMessages[0].message, /sig\.energia\.gob\.ar/);
+}
+console.log("  [OK] 10. Soporte WMTS y Combobox con normalizacion, fallo limpio y aviso al usuario");
+
+// =========================================================================
+// 11. Progressive rendering in multi-service section (e.g. industria-servicios + sig.energia.gob.ar)
+// =========================================================================
+{
+  let resolveSlowEnergia;
+  const slowEnergiaPromise = new Promise((resolve) => {
+    resolveSlowEnergia = resolve;
+  });
+
+  const ignXml = JSON.stringify({
+    serviceTitle: "IGN Industria",
+    layers: [{ name: "planta_potabilizadora_de_agua", title: "Planta potabilizadora de agua" }],
+  });
+  const energiaPartialXml = JSON.stringify({
+    serviceTitle: "Energía",
+    layers: [{ name: "visor_centrales_unificacion", title: "Central eléctrica" }],
+  });
+
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: (url) => {
+      if (url.includes("wms.ign.gob.ar")) {
+        return Promise.resolve({ ok: true, status: 200, text: async () => ignXml });
+      }
+      if (url.includes("request=GetMap")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/vnd.ogc.se_xml; charset=UTF-8" },
+          text: async () => "<ServiceExceptionReport/>",
+        });
+      }
+      return slowEnergiaPromise;
+    },
+  });
+
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-industria-servicios");
+  gm.addLazyInitLayerInfoCounter("lista-industria-servicios");
+
+  const ignInfo = new LayersInfoWMS(
+    "https://wms.ign.gob.ar/geoserver/industria-servicios/wms?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "industria-servicios",
+    10,
+    "Industria y Servicios",
+    "",
+    "application/json",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  ignInfo.setAllowebLayers(["planta_potabilizadora_de_agua"]);
+
+  const energiaInfo = new LayersInfoWMS(
+    "https://sig.energia.gob.ar/wmsenergia?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "industria-servicios",
+    10,
+    "Industria y Servicios",
+    "",
+    "text/html",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  energiaInfo.setAllowebLayers(["visor_centrales_unificacion", "planosbase_concesiones_explotacion"]);
+
+  const ignPromise = ignInfo.get(gm);
+  const energiaPromise = energiaInfo.get(gm);
+
+  // Al resolver IGN, sus capas deben renderizarse de inmediato sin esperar a sig.energia.gob.ar
+  await ignPromise;
+  assert.deepEqual(
+    gm._state().printedSections,
+    ["industria-servicios"],
+    "Fast service layers must render progressively before slow service finishes",
+  );
+  assert.equal(Object.keys(gm.items["industria-servicios"].itemsComposite).length, 1);
+  assert.equal(gm._state().lazyCounters["lista-industria-servicios"], 1);
+
+  // Luego responde sig.energia.gob.ar con 1 capa disponible y 1 ausente
+  resolveSlowEnergia({ ok: true, status: 200, text: async () => energiaPartialXml });
+  await energiaPromise;
+
+  assert.ok(
+    gm._state().printedSections.length >= 2,
+    "Section re-renders progressively when slow service finishes",
+  );
+  const loadedNames = Object.values(gm.items["industria-servicios"].itemsComposite).map(
+    (item) => item.capa.nombre,
+  );
+  assert.deepEqual(loadedNames.sort(), [
+    "planta_potabilizadora_de_agua",
+    "visor_centrales_unificacion",
+  ]);
+  assert.equal(gm._state().lazyCounters["lista-industria-servicios"], 0);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "warning");
+  assert.match(userMessages[0].message, /planosbase_concesiones_explotacion/);
+}
+{
+  // Caso B de carga progresiva: el servicio lento nunca responde (timeout)
+  let rejectSlowEnergia;
+  const slowEnergiaPromise = new Promise((_resolve, reject) => {
+    rejectSlowEnergia = reject;
+  });
+
+  const ignXml = JSON.stringify({
+    serviceTitle: "IGN Industria",
+    layers: [{ name: "planta_potabilizadora_de_agua", title: "Planta potabilizadora de agua" }],
+  });
+
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: (url) => {
+      if (url.includes("wms.ign.gob.ar")) {
+        return Promise.resolve({ ok: true, status: 200, text: async () => ignXml });
+      }
+      if (url.includes("request=GetMap")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/vnd.ogc.se_xml; charset=UTF-8" },
+          text: async () => "<ServiceExceptionReport/>",
+        });
+      }
+      return slowEnergiaPromise;
+    },
+  });
+
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-industria-servicios");
+  gm.addLazyInitLayerInfoCounter("lista-industria-servicios");
+
+  const ignInfo = new LayersInfoWMS(
+    "https://wms.ign.gob.ar/geoserver/industria-servicios/wms?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "industria-servicios",
+    10,
+    "Industria y Servicios",
+    "",
+    "application/json",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  ignInfo.setAllowebLayers(["planta_potabilizadora_de_agua"]);
+
+  const energiaInfo = new LayersInfoWMS(
+    "https://sig.energia.gob.ar/wmsenergia?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "industria-servicios",
+    10,
+    "Industria y Servicios",
+    "",
+    "text/html",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  energiaInfo.setAllowebLayers(["visor_centrales_unificacion", "planosbase_concesiones_explotacion"]);
+
+  const ignPromise = ignInfo.get(gm);
+  const energiaPromise = energiaInfo.get(gm);
+
+  await ignPromise;
+  assert.equal(Object.keys(gm.items["industria-servicios"].itemsComposite).length, 1);
+
+  const timeoutErr = new Error("The operation was aborted");
+  timeoutErr.name = "AbortError";
+  rejectSlowEnergia(timeoutErr);
+  await energiaPromise;
+
+  const loadedNames = Object.values(gm.items["industria-servicios"].itemsComposite).map(
+    (item) => item.capa.nombre,
+  );
+  assert.deepEqual(loadedNames, ["planta_potabilizadora_de_agua"]);
+  assert.equal(gm._state().lazyCounters["lista-industria-servicios"], 0);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "error");
+  assert.match(userMessages[0].message, /No hubo respuesta del servicio/);
+  assert.match(userMessages[0].message, /sig\.energia\.gob\.ar/);
+}
+console.log("  [OK] 11. Carga progresiva en seccion multi-servicio ante servicio lento o sin respuesta");
+
+// =========================================================================
+// 12. Verificacion capa por capa (GetMap) cuando falla GetCapabilities
+//     (ej. sig.energia.gob.ar: 3 funcionan, 1 devuelve ServiceException XML)
+// =========================================================================
+{
+  let resolveSlowLayer;
+  const slowLayerPromise = new Promise((resolve) => {
+    resolveSlowLayer = resolve;
+  });
+
+  const {
+    buildGetMapProbeUrl,
+    LayersInfoWMS,
+    Tab,
+    ImpresorGrupoHTML,
+    logs,
+    userMessages,
+    setGestorMenu,
+  } = createEntitiesContext({
+    fetchImpl: (url) => {
+      if (url.includes("request=GetCapabilities")) {
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        return Promise.reject(err);
+      }
+      if (url.includes("layers=pozos_noconvencionales_shale")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/vnd.ogc.se_xml; charset=UTF-8" },
+          text: async () => "<ServiceExceptionReport><ServiceException>msDrawMap(): failed</ServiceException></ServiceExceptionReport>",
+        });
+      }
+      if (url.includes("layers=enargas_visor_gasoductos_transporte")) {
+        return slowLayerPromise;
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => "image/png" },
+        text: async () => "",
+      });
+    },
+  });
+
+  assert.equal(
+    buildGetMapProbeUrl("https://sig.energia.gob.ar/wmsenergia?", "wms", "1.3.0", "visor_centrales_unificacion"),
+    "https://sig.energia.gob.ar/wmsenergia?service=WMS&version=1.3.0&request=GetMap&layers=visor_centrales_unificacion&styles=&format=image%2Fpng&transparent=true&crs=EPSG%3A3857&bbox=-7500000,-4500000,-6500000,-3500000&width=64&height=64",
+  );
+
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-industria-servicios");
+
+  const energia = new LayersInfoWMS(
+    "https://sig.energia.gob.ar/wmsenergia?",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "industria-servicios",
+    10,
+    "Industria y Servicios",
+    "",
+    "text/html",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  energia.setAllowebLayers([
+    "visor_centrales_unificacion",
+    "planosbase_ductos",
+    "pozos_noconvencionales_shale",
+    "enargas_visor_gasoductos_transporte",
+  ]);
+  energia.setCustomizedLayers({
+    visor_centrales_unificacion: { new_title: "Central eléctrica" },
+    planosbase_ductos: { new_title: "Ducto de hidrocarburos y agua" },
+    pozos_noconvencionales_shale: { new_title: "Pozo de hidrocarburos Shale (RES.319/93)" },
+    enargas_visor_gasoductos_transporte: { new_title: "Ducto de gas troncales" },
+  });
+
+  const loadPromise = energia.get(gm);
+
+  // Dar oportunidad al event loop para que resuelvan las 2 capas rápidas antes de la lenta
+  await new Promise((r) => setTimeout(r, 20));
+  const midLoaded = Object.values(gm.items["industria-servicios"].itemsComposite).map(
+    (item) => item.capa.nombre,
+  );
+  assert.deepEqual(
+    midLoaded.sort(),
+    ["planosbase_ductos", "visor_centrales_unificacion"],
+    "Fast layers appear progressively before slow layer finishes",
+  );
+  assert.ok(
+    gm._state().printedSections.length >= 2,
+    "printOnlySection is called progressively as each fast layer responds",
+  );
+
+  // Resolver la capa lenta con image/png
+  resolveSlowLayer({
+    ok: true,
+    status: 200,
+    headers: { get: () => "image/png" },
+    text: async () => "",
+  });
+  await loadPromise;
+
+  const finalLoaded = Object.values(gm.items["industria-servicios"].itemsComposite).map(
+    (item) => item.capa.nombre,
+  );
+  assert.deepEqual(finalLoaded.sort(), [
+    "enargas_visor_gasoductos_transporte",
+    "planosbase_ductos",
+    "visor_centrales_unificacion",
+  ]);
+  assert.ok(!gm._state().availableLayers.includes("pozos_noconvencionales_shale"));
+  assert.equal(energia._executed, true, "Service with verified working layers stays executed");
+  assert.equal(gm._state().lazyCounters["lista-industria-servicios"], 0);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "warning");
+  assert.match(userMessages[0].message, /Pozo de hidrocarburos Shale \(RES\.319\/93\)/);
+  assert.match(userMessages[0].message, /no está disponible/);
+  assert.ok(logs.warn.some((m) => m.includes("se verificaron por GetMap y cargaron 3 capa(s)")));
+}
+{
+  // Subcaso B: fetch bloqueado por CORS -> fallback a verificación por Image()
+  class MockImage {
+    set src(val) {
+      this._src = val;
+      if (!val) return;
+      setTimeout(() => {
+        if (val.includes("capa_valida")) {
+          this.onload?.();
+        } else {
+          this.onerror?.();
+        }
+      }, 1);
+    }
+  }
+  const { LayersInfoWMS, Tab, ImpresorGrupoHTML, userMessages, setGestorMenu } = createEntitiesContext({
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+    imageImpl: MockImage,
+  });
+
+  const gm = setGestorMenu(makeMockGestorMenu({ lazy: true }));
+  gm.addLazyInitLayerInfoCounter("lista-cors-probe");
+  const info = new LayersInfoWMS(
+    "https://nocors.example.org/wms",
+    "wms",
+    "1.3.0",
+    new Tab({ id: "Datos", content: "Datos" }),
+    "cors-probe",
+    10,
+    "Servicio Sin CORS",
+    "",
+    "text/html",
+    "wms",
+    null,
+    "",
+    new ImpresorGrupoHTML(),
+  );
+  info.setAllowebLayers(["capa_valida", "capa_rota"]);
+  await info.get(gm);
+
+  const loaded = Object.values(gm.items["cors-probe"].itemsComposite).map((i) => i.capa.nombre);
+  assert.deepEqual(loaded, ["capa_valida"], "Image probe loads valid layer even when fetch is blocked by CORS");
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].type, "warning");
+  assert.match(userMessages[0].message, /capa_rota/);
+}
+console.log("  [OK] 12. Verificacion capa por capa por GetMap (y fallback Image sin CORS) ante fallo de GetCapabilities");
 
 console.log("\nTodos los escenarios de test-geoservice-loading pasaron exitosamente!");
