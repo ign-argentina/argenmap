@@ -1194,22 +1194,71 @@
   }
 
   /**
-   * Construye el endpoint OWS para GetCapabilities replicando `LayersInfoWMS.getHostOWS()`.
+   * Construye el endpoint OWS para GetCapabilities replicando `normalizeGeoserviceBaseUrl()`.
    * @param {string} host - Host configurado.
    * @param {string} service - Tipo de servicio (`wms`).
    * @returns {string}
    */
   function buildWmsOwsEndpoint(host, service = "wms") {
-    let owsHost = String(host || "").trim();
-    if (
-      String(service || "wms").toLowerCase() === "wms" &&
-      owsHost.includes("/geoserver") &&
-      !owsHost.endsWith("/wms") &&
-      !owsHost.endsWith("/wms?")
-    ) {
-      owsHost += "/wms";
+    if (typeof root?.normalizeGeoserviceBaseUrl === "function") {
+      return root.normalizeGeoserviceBaseUrl(host, service);
     }
-    return owsHost;
+    const trimmed = String(host || "").trim();
+    if (!trimmed) return "";
+    const svc = String(service || "wms").trim().toLowerCase();
+
+    const applyServicePath = (pathValue) => {
+      const cleanPath =
+        pathValue && pathValue !== "/" ? pathValue.replace(/\/+$/, "") : pathValue || "";
+      const lowerPath = cleanPath.toLowerCase();
+      if (
+        svc === "wms" &&
+        lowerPath.includes("/geoserver") &&
+        !lowerPath.endsWith("/wms") &&
+        !lowerPath.endsWith("/ows")
+      ) {
+        return `${cleanPath}/wms`;
+      }
+      return cleanPath || "/";
+    };
+
+    if (typeof URL === "function") {
+      try {
+        const parsed = new URL(trimmed);
+        parsed.hash = "";
+        parsed.pathname = applyServicePath(parsed.pathname);
+        const keysToDelete = [];
+        for (const key of parsed.searchParams.keys()) {
+          const lowerKey = key.toLowerCase();
+          if (lowerKey === "service" || lowerKey === "request" || lowerKey === "version") {
+            keysToDelete.push(key);
+          }
+        }
+        if (keysToDelete.length > 0) {
+          keysToDelete.forEach((key) => parsed.searchParams.delete(key));
+        } else if (parsed.search === "?") {
+          parsed.search = "";
+        }
+        return parsed.toString().replace(/\?$/, "");
+      } catch (_err) {
+        // Fallback para URLs relativas o entornos sin URL
+      }
+    }
+
+    const withoutHash = trimmed.split("#")[0];
+    const qIdx = withoutHash.indexOf("?");
+    const rawPath = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+    const rawQuery = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : "";
+    const normalizedPath = applyServicePath(rawPath).replace(/\/$/, "") || rawPath;
+    const keptParams = rawQuery
+      .split("&")
+      .filter((part) => {
+        if (!part) return false;
+        const eqIdx = part.indexOf("=");
+        const key = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).toLowerCase();
+        return key !== "service" && key !== "request" && key !== "version";
+      });
+    return keptParams.length > 0 ? `${normalizedPath}?${keptParams.join("&")}` : normalizedPath;
   }
 
   /**
@@ -2074,27 +2123,75 @@
       wmsLayerInfo._executed = true;
     }
 
-    const owsEndpoint =
-      wmsLayerInfo && typeof wmsLayerInfo.getHostOWS === "function"
-        ? wmsLayerInfo.getHostOWS()
-        : buildWmsOwsEndpoint(wmsItem.host, service);
-    const separator = owsEndpoint.includes("?") ? "&" : "?";
-    const capabilitiesUrl = `${owsEndpoint}${separator}service=${service.toUpperCase()}&version=${version}&request=GetCapabilities`;
+    const capabilitiesUrl =
+      typeof root?.buildCapabilitiesUrl === "function"
+        ? root.buildCapabilitiesUrl(wmsItem.host, service, version)
+        : (() => {
+            const owsEndpoint =
+              wmsLayerInfo && typeof wmsLayerInfo.getHostOWS === "function"
+                ? wmsLayerInfo.getHostOWS()
+                : buildWmsOwsEndpoint(wmsItem.host, service);
+            const separator = owsEndpoint.includes("?") ? "&" : "?";
+            return `${owsEndpoint}${separator}service=${service.toUpperCase()}&version=${version}&request=GetCapabilities`;
+          })();
 
-    const response = await fetchFn(capabilitiesUrl);
-
-    if (generationId !== _updateGeneration) {
-      return { stale: true, wmsLayerInfo: null, subItems: [], keyword: "", abstract: "" };
+    let responseText = "";
+    if (typeof root?.fetchCapabilitiesWithRetry === "function") {
+      const result = await root.fetchCapabilitiesWithRetry(capabilitiesUrl, {
+        fetchFn,
+        useCache: false,
+        context: {
+          service,
+          section: wmsItem.seccion,
+          name: wmsItem.nombre,
+          host: wmsItem.host,
+          url: capabilitiesUrl,
+          allowedLayers: wmsItem.allowed_layers,
+        },
+      });
+      if (generationId !== _updateGeneration) {
+        return { stale: true, wmsLayerInfo: null, subItems: [], keyword: "", abstract: "" };
+      }
+      responseText = result.text;
+    } else {
+      let response = null;
+      let lastFetchError = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          response = await fetchFn(capabilitiesUrl);
+          if (
+            response &&
+            !response.ok &&
+            attempt === 1 &&
+            (response.status === 408 ||
+              response.status === 429 ||
+              (response.status >= 500 && response.status <= 599))
+          ) {
+            continue;
+          }
+          lastFetchError = null;
+          break;
+        } catch (err) {
+          lastFetchError = err;
+          if (attempt === 1) {
+            continue;
+          }
+        }
+      }
+      if (generationId !== _updateGeneration) {
+        return { stale: true, wmsLayerInfo: null, subItems: [], keyword: "", abstract: "" };
+      }
+      if (lastFetchError) {
+        throw lastFetchError;
+      }
+      if (!response || !response.ok) {
+        const status = response ? `${response.status} ${response.statusText || ""}`.trim() : "Network error";
+        throw new Error(
+          `GetCapabilities request failed for '${wmsItem.seccion}' (${wmsItem.host}): ${status}`
+        );
+      }
+      responseText = await response.text();
     }
-
-    if (!response || !response.ok) {
-      const status = response ? `${response.status} ${response.statusText || ""}`.trim() : "Network error";
-      throw new Error(
-        `GetCapabilities request failed for '${wmsItem.seccion}' (${wmsItem.host}): ${status}`
-      );
-    }
-
-    const responseText = await response.text();
 
     if (generationId !== _updateGeneration) {
       return { stale: true, wmsLayerInfo: null, subItems: [], keyword: "", abstract: "" };
@@ -2186,17 +2283,42 @@
       const kwNode = getDescendants(serviceNode, "Keyword")[0];
       keyword = getElementText(kwNode);
 
-      const allowedSet = Array.isArray(wmsItem.allowed_layers)
-        ? new Set(wmsItem.allowed_layers)
+      const stripPrefix = (name) => {
+        if (typeof name !== "string") return "";
+        const idx = name.indexOf(":");
+        return idx >= 0 ? name.slice(idx + 1) : name;
+      };
+      const resolveKey = (layerName, keys) => {
+        if (!layerName || !Array.isArray(keys)) return null;
+        if (keys.includes(layerName)) return layerName;
+        const hasPrefix = layerName.includes(":");
+        const stripped = stripPrefix(layerName);
+        return (
+          keys.find((candidate) => {
+            if (typeof candidate !== "string" || !candidate) return false;
+            if (!hasPrefix && candidate.includes(":")) {
+              return stripPrefix(candidate) === layerName;
+            }
+            if (hasPrefix && !candidate.includes(":")) {
+              return stripped === candidate;
+            }
+            return false;
+          }) || null
+        );
+      };
+
+      const allowedList = Array.isArray(wmsItem.allowed_layers)
+        ? wmsItem.allowed_layers
         : null;
       const customizedMap = isPlainObject(wmsItem.customize_layers)
         ? wmsItem.customize_layers
         : null;
+      const customizedKeys = customizedMap ? Object.keys(customizedMap) : null;
 
       const isAllowed = (layerName) => {
         if (!layerName) return false;
-        if (allowedSet) return allowedSet.has(layerName);
-        if (customizedMap) return Object.prototype.hasOwnProperty.call(customizedMap, layerName);
+        if (allowedList) return Boolean(resolveKey(layerName, allowedList));
+        if (customizedKeys) return Boolean(resolveKey(layerName, customizedKeys));
         return true;
       };
 
@@ -2213,8 +2335,10 @@
         const iName = getElementText(getDirectChild(layerEl, "Name"));
         const rawTitle = getElementText(getDirectChild(layerEl, "Title")) || iName;
         const rawAbstract = getElementText(getDirectChild(layerEl, "Abstract")) || "";
-        const iTitle = customizedMap?.[iName]?.new_title || rawTitle;
-        const iAbstract = customizedMap?.[iName]?.new_abstract || rawAbstract;
+        const customizedKey = customizedKeys ? resolveKey(iName, customizedKeys) : null;
+        const customEntry = customizedKey ? customizedMap[customizedKey] : null;
+        const iTitle = customEntry?.new_title || rawTitle;
+        const iAbstract = customEntry?.new_abstract || rawAbstract;
 
         const capaObj = CapaClass
           ? new CapaClass(
